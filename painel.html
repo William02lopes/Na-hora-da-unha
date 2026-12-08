@@ -536,6 +536,8 @@ function getSharedKey() {
 }
 const STRIPE_URL    = 'https://pay.cakto.com.br/n6py9h3_904848';
 const TRIAL_DAYS    = 7;
+const TRIAL_GATE_URL = 'https://xqtieypxpcjibexplihg.supabase.co/functions/v1/trial-gate';
+const TRIAL_BLOCKED_MSG = 'Seu teste grátis de 7 dias já foi usado neste aparelho. Para continuar, assine o plano de R$ 59,90/mês';
 const SUB_DAYS      = 30;
 
 // Dados compartilhados — lidos pelo app do cliente também
@@ -557,7 +559,8 @@ let shared = {
 let session = {
   user: null,
   trialStart: null,
-  subStart: null
+  subStart: null,
+  trialBlocked: false
 };
 
 // ─── Persistência ───────────────────────────────────────────
@@ -609,7 +612,12 @@ function getStatus() {
   if (!session.user) return 'auth';
   if (!session.user.name || !session.user.company) return 'setup';
   const now = Date.now();
-  if (!session.trialStart) { session.trialStart = now; saveSession(); }
+  if (session.trialBlocked) return 'paywall_trial_used';
+  // O início do teste NÃO é criado no navegador: ele só passa a
+  // existir depois que a Edge Function trial-gate registra o
+  // aparelho no servidor. Sem trial_start do servidor (e sem
+  // assinatura paga), não há acesso ao app.
+  if (!session.trialStart && !session.subStart) return 'paywall_trial';
   if (session.subStart) {
     const days = (now - session.subStart) / 864e5;
     return days < SUB_DAYS ? 'app' : 'paywall_renewal';
@@ -625,6 +633,93 @@ function getDaysLeft() {
   return TRIAL_DAYS;
 }
 
+// ─── Bloqueio "1 teste por aparelho" ────────────────────────
+// A impressão do aparelho é um SHA-256 de atributos estáveis do
+// navegador (userAgent, plataforma, idioma, tela, fuso horário,
+// hardware, canvas). Ela NÃO identifica a pessoa, só o aparelho.
+// O IP nunca sai do servidor: a Edge Function trial-gate calcula
+// o hash do IP do lado dela. O bloqueio é decidido no servidor;
+// o navegador só exibe o resultado.
+async function sha256Hex(str) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+function getDeviceId() {
+  try {
+    let id = localStorage.getItem('nhdu_device_id');
+    if (!id) { id = crypto.randomUUID(); localStorage.setItem('nhdu_device_id', id); }
+    return id;
+  } catch(e) { return ''; }
+}
+async function computeDeviceFingerprint() {
+  let canvas = '';
+  try {
+    const c = document.createElement('canvas');
+    const x = c.getContext('2d');
+    x.textBaseline = 'top'; x.font = '14px Arial';
+    x.fillText('nhdu-fp', 2, 2);
+    canvas = c.toDataURL();
+  } catch(e) {}
+  const parts = [
+    navigator.userAgent || '', navigator.platform || '',
+    navigator.language || '', (navigator.languages || []).join(','),
+    screen.width + 'x' + screen.height + 'x' + screen.colorDepth,
+    Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+    String(navigator.hardwareConcurrency || ''),
+    String(navigator.deviceMemory || ''),
+    String(navigator.maxTouchPoints || ''), canvas
+  ];
+  return sha256Hex(parts.join('|'));
+}
+async function trialGate(action) {
+  if (!SB_ON || !authUser) return { eligible: true, skipped: true };
+  try {
+    const fp = await computeDeviceFingerprint();
+    // O token de sessão prova quem é o usuário: a Edge Function
+    // valida o token e IGNORA qualquer user_id/e-mail do corpo.
+    // (A chave pública sb_publishable_... não é um JWT, por isso
+    // a função é deployada com Verify JWT DESLIGADO.)
+    const { data: sess } = await sb.auth.getSession();
+    const token = sess && sess.session ? sess.session.access_token : '';
+    if (!token) return { eligible: null, error: true };
+    const res = await fetch(TRIAL_GATE_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'apikey': SB_KEY,
+        'Authorization': 'Bearer ' + token
+      },
+      body: JSON.stringify({
+        action,
+        device_fingerprint: fp,
+        device_id: getDeviceId()
+      })
+    });
+    return await res.json();
+  } catch(e) {
+    console.error('trial-gate falhou:', e);
+    return { eligible: null, error: true }; // sem resposta do servidor: não decide sozinho
+  }
+}
+let trialGateDone = false;
+async function ensureTrialRegistered() {
+  if (trialGateDone) return { eligible: true };
+  const r = await trialGate('register');
+  if (r.error) return { eligible: null, error: true };
+  if (!r.eligible) { showTrialBlocked(); return { eligible: false }; }
+  trialGateDone = true;
+  if (r.trial_started_at) { session.trialStart = Date.parse(r.trial_started_at); saveSession(); }
+  return { eligible: true };
+}
+function showTrialBlocked() {
+  session.trialBlocked = true;
+  saveSession();
+  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+  document.getElementById('pw-title').textContent = 'Teste grátis já usado neste aparelho';
+  document.getElementById('pw-sub').textContent = TRIAL_BLOCKED_MSG;
+  document.getElementById('screen-paywall').classList.add('active');
+}
+
 // ─── Roteamento ─────────────────────────────────────────────
 function route() {
   const st = getStatus();
@@ -635,11 +730,13 @@ function route() {
   } else if (st === 'setup') {
     document.getElementById('screen-setup').classList.add('active');
     prefillSetup();
-  } else if (st === 'paywall_trial' || st === 'paywall_renewal') {
-    document.getElementById('pw-title').textContent = st === 'paywall_trial' ? 'Período gratuito encerrado' : 'Renovação necessária';
-    document.getElementById('pw-sub').textContent = st === 'paywall_trial'
-      ? 'Seus 7 dias grátis acabaram. Assine para continuar sem perder seus dados.'
-      : 'Sua assinatura de 30 dias venceu. Renove para continuar.';
+  } else if (st === 'paywall_trial' || st === 'paywall_renewal' || st === 'paywall_trial_used') {
+    document.getElementById('pw-title').textContent = st === 'paywall_trial_used' ? 'Teste grátis já usado neste aparelho' : (st === 'paywall_trial' ? 'Período gratuito encerrado' : 'Renovação necessária');
+    document.getElementById('pw-sub').textContent = st === 'paywall_trial_used'
+      ? TRIAL_BLOCKED_MSG
+      : (st === 'paywall_trial'
+        ? 'Seus 7 dias grátis acabaram. Assine para continuar sem perder seus dados.'
+        : 'Sua assinatura de 30 dias venceu. Renove para continuar.');
     document.getElementById('screen-paywall').classList.add('active');
   } else {
     document.getElementById('screen-app').classList.add('active');
@@ -718,7 +815,7 @@ function prefillSetup() {
   if (session.user && session.user.name) document.getElementById('setup-name').value = session.user.name;
 }
 
-function finishSetup() {
+async function finishSetup() {
   const name    = document.getElementById('setup-name').value.trim();
   const company = document.getElementById('setup-company').value.trim();
   const city    = document.getElementById('setup-city').value.trim();
@@ -728,7 +825,15 @@ function finishSetup() {
   // Generate a unique studioId if this is first setup
   const studioId = (session.user && session.user.studioId) || uid();
   session.user = { ...session.user, name, company, city, phone, initials: getInitials(name), studioId };
-  session.trialStart = session.trialStart || Date.now();
+  // 1 teste por aparelho: só começa o teste se o servidor liberar.
+  if (SB_ON && !session.trialStart && !session.subStart) {
+    const chk = await ensureTrialRegistered();
+    if (chk.error) { showNotif('Não foi possível verificar seu teste grátis. Verifique a conexão e tente novamente.', 1); return; }
+    if (!chk.eligible) return; // showTrialBlocked() já exibiu a tela
+    session.trialStart = session.trialStart || Date.now();
+  } else {
+    session.trialStart = session.trialStart || Date.now();
+  }
   // Studio info shared with client app
   shared.studio = { name, company, city, phone, rating: 4.9, totalReviews: 0 };
   // Default services if first time
@@ -779,10 +884,14 @@ function goToStripe() {
 }
 
 function activateSub() {
-  session.subStart = Date.now();
-  saveSession(); syncToAccount();
-  showNotif('Assinatura ativada! Bem-vinda 🎉');
-  setTimeout(route, 800);
+  // ANTES: esta função ativava a assinatura localmente, sem
+  // pagamento — qualquer pessoa liberava o app sozinha.
+  // AGORA: a assinatura só é liberada quando o webhook da Cakto
+  // confirma o pagamento (a versão do Supabase, no fim do
+  // arquivo, sobrescreve esta função e chama checkPay, que lê
+  // profiles.sub_start). Aqui, sem Supabase, só resta pagar.
+  showNotif('Para ativar a assinatura, conclua o pagamento via Cakto.', 1);
+  goToStripe();
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -1580,6 +1689,8 @@ async function push(){
   ensureIds(u);const pid=u.studioId;
   try{
     const px={slug:u.slug,studio_name:u.company,owner_name:u.name,city:u.city||'',whatsapp:u.phone||''};
+    if(session.trialStart)px.trial_start=session.trialStart;
+    if(session.subStart)px.sub_start=session.subStart;
     const ex0=await sb.from('profiles').select('id').eq('id',pid).maybeSingle();
     let r=ex0.data?await sb.from('profiles').update(px).eq('id',pid):await sb.from('profiles').insert({id:pid,user_id:authUser.id,...px});
     if(r.error)throw r.error;
@@ -1601,11 +1712,20 @@ async function pullAll(){
   if(error){showNotif('Erro ao carregar seus dados.',1);return}
   if(!p){
     const u=session.user;
-    if(u&&u.email===em&&u.name&&u.company){schedulePush();return} // migra dados que já estavam neste aparelho
+    if(u&&u.email===em&&u.name&&u.company){
+      const chk = await ensureTrialRegistered();
+      if (chk.error) { showNotif('Não foi possível verificar seu teste grátis. Verifique a conexão e tente novamente.', 1); return; }
+      if (!chk.eligible) return; // showTrialBlocked() já exibiu a tela
+      schedulePush(); return} // migra dados que já estavam neste aparelho
     session.user={email:em,name:'',company:'',city:'',phone:'',initials:'??'};
     shared.services=[];shared.appts=[];shared.clients=[];saveSession();return}
   session.user={email:em,name:p.owner_name,company:p.studio_name,city:p.city,phone:p.whatsapp,initials:getInitials(p.owner_name),studioId:p.id,slug:p.slug};
   session.trialStart=p.trial_start?+p.trial_start:null;session.subStart=p.sub_start?+p.sub_start:null;
+  if (!session.trialStart && !session.subStart) {
+    const chk = await ensureTrialRegistered();
+    if (chk.error) { showNotif('Não foi possível verificar seu teste grátis. Verifique a conexão e tente novamente.', 1); }
+    else if (!chk.eligible) return; // showTrialBlocked() já exibiu a tela
+  }
   const[sv,ap]=await Promise.all([sb.from('services').select('*').eq('profile_id',p.id).order('position'),sb.from('appointments').select('*').eq('profile_id',p.id)]);
   let cl=[];try{const l=JSON.parse(localStorage.getItem(getSharedKey()));if(l&&Array.isArray(l.clients))cl=l.clients}catch(e){}
   shared={services:(sv.data||[]).map(s=>({id:s.id,icon:s.emoji,name:s.name,price:+s.price,dur:durTxt(s.minutes),desc:s.descr||''})),
@@ -1636,7 +1756,7 @@ if(SB_ON){
     if(!email.includes('@')){showNotif('Digite seu e-mail acima primeiro.',1);return}
     const r=await sb.auth.resetPasswordForEmail(email,{redirectTo:location.href.split('#')[0]});
     showNotif(r.error?r.error.message:'Enviamos um link para redefinir a senha.',!!r.error)};
-  logout=async function(){await sb.auth.signOut();authUser=null;session={user:null,trialStart:null,subStart:null};saveSession();route()};
+  logout=async function(){await sb.auth.signOut();authUser=null;session={user:null,trialStart:null,subStart:null,trialBlocked:false};saveSession();route()};
   sb.auth.onAuthStateChange(ev=>{if(ev==='PASSWORD_RECOVERY'){const np=prompt('Nova senha (mínimo 6 caracteres):');
     if(np&&np.length>=6)sb.auth.updateUser({password:np}).then(()=>showNotif('Senha redefinida!'))}});
   // Pagamento: libera sozinho quando o webhook da Cakto confirma
